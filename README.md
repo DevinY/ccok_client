@@ -15,7 +15,24 @@
 
 使用本軟體即表示你了解並接受以上風險。
 
-## 最快：LINE 連線
+## 最快：接進自己的 AiCenter 帳號
+
+Colab 或自己電腦已經跑著 ComfyUI（例如 8188），一行就好：
+
+```bash
+git clone --depth 1 https://github.com/DevinY/ccok_client.git
+cd ccok_client
+python3 ccok auth aicenter 8188
+```
+
+畫面會印出 **6 碼配對碼**與確認連結（`https://ai.ccc.tc/colab/pair?code=XXXXXX`）。
+打開連結登入 AiCenter 按「確認連接 ComfyUI 通道」，或到 AiCenter「設定 > Colab」輸入 6 碼。
+確認後 AiCenter 自動把你的 ComfyUI 主機設成 `http://ccok:17422`，不用開防火牆、不用填網址、不用設 MCP。
+程式要留著；網路斷掉會自動重連，配對碼 10 分鐘沒確認會自動換一組。
+
+省略埠時預設 8188；ComfyUI 聽別的位址可寫 `python3 ccok auth aicenter 192.168.1.20:8188`。
+
+## LINE 連線
 
 **Colab**（假設服務聽在本機 80，例如 nginx）：
 

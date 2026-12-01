@@ -4,6 +4,7 @@
 ./ccok 8818
 ./ccok gpu
 ./ccok auth line 8188
+./ccok auth aicenter 8188
 ./ccok Ab3k9q 8088
 ./ccok Ab3k9q 0.0.0.0:8088
 """
@@ -32,6 +33,17 @@ TYPE_DATA = 2
 TYPE_CLOSE = 3
 TYPE_PING = 4
 TYPE_PONG = 5
+
+
+class AuthRejected(ConnectionError):
+    """伺服器回 ERR auth：金鑰或配對 token 失效。"""
+
+
+class PairExpired(ConnectionError):
+    """配對碼過期沒人確認。"""
+
+
+LOOPBACK_NAMES = {"127.0.0.1", "localhost"}
 
 
 def log(message: str) -> None:
@@ -132,9 +144,17 @@ def parse(argv: list[str]) -> tuple[str, str, int, str]:
         return "open", "127.0.0.1", 8189, ""
     if argv == ["gpu"]:
         return "gpu", "127.0.0.1", 8189, ""
+    if argv[0] == "auth" and len(argv) >= 2 and argv[1] == "aicenter":
+        if len(argv) > 3:
+            raise SystemExit("用法: ./ccok auth aicenter [8188|位址:埠]")
+        if len(argv) == 3:
+            host, port = split_listen(argv[2], "用法: ./ccok auth aicenter [8188|位址:埠]")
+        else:
+            host, port = "127.0.0.1", 8188
+        return "auth_aicenter", host, port, ""
     if argv[0] == "auth":
         if len(argv) == 1 or argv[1] != "line":
-            raise SystemExit("用法: ./ccok auth line [8188]")
+            raise SystemExit("用法: ./ccok auth line [8188] | ./ccok auth aicenter [8188]")
         port = 8188
         if len(argv) >= 3:
             if not argv[2].isdigit():
@@ -149,7 +169,7 @@ def parse(argv: list[str]) -> tuple[str, str, int, str]:
         if len(argv) >= 2:
             host, port = split_listen(argv[1], "用法: ./ccok <連線碼> [埠|位址:埠]")
         return "pair", host, port, argv[0]
-    raise SystemExit("用法: ./ccok 8818 | ./ccok 0.0.0.0:8088 | ./ccok gpu | ./ccok auth line 8188 | ./ccok <連線碼> [埠|位址:埠]")
+    raise SystemExit("用法: ./ccok 8818 | ./ccok 0.0.0.0:8088 | ./ccok gpu | ./ccok auth line 8188 | ./ccok auth aicenter 8188 | ./ccok <連線碼> [埠|位址:埠]")
 
 
 async def send(writer: asyncio.StreamWriter, lock: asyncio.Lock, kind: int, stream_id: int, payload: bytes = b"") -> None:
@@ -174,8 +194,22 @@ async def connect(server: str, role: str, token: str) -> tuple[asyncio.StreamRea
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=20)
     if not line.startswith(b"OK "):
-        raise ConnectionError(line.decode("utf-8", "replace").strip() or "auth failed")
+        writer.close()
+        text = line.decode("utf-8", "replace").strip() or "auth failed"
+        if text.startswith("ERR auth"):
+            raise AuthRejected(text)
+        raise ConnectionError(text)
     return reader, writer
+
+
+async def open_upstream(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """127.0.0.1 連不上時改試 ::1（macOS 上有些服務只聽 localhost 的 IPv6）。"""
+    try:
+        return await asyncio.open_connection(host, port)
+    except OSError:
+        if host not in LOOPBACK_NAMES:
+            raise
+        return await asyncio.open_connection("::1", port)
 
 
 class Inbox:
@@ -193,8 +227,14 @@ async def run_gpu(server: str, token: str, upstream: str) -> None:
         await asyncio.sleep(3)
 
 
-async def gpu_session(server: str, token: str, up_host: str, up_port: int) -> None:
-    reader, writer = await connect(server, "gpu", token)
+async def gpu_session(
+    server: str,
+    token: str,
+    up_host: str,
+    up_port: int,
+    conn: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None,
+) -> None:
+    reader, writer = conn if conn is not None else await connect(server, "gpu", token)
     lock = asyncio.Lock()
     streams: dict[int, Inbox] = {}
     log(f"gpu up -> {up_host}:{up_port}")
@@ -202,7 +242,7 @@ async def gpu_session(server: str, token: str, up_host: str, up_port: int) -> No
     async def relay(stream_id: int) -> None:
         inbox = streams[stream_id]
         try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(up_host, up_port)
+            upstream_reader, upstream_writer = await open_upstream(up_host, up_port)
         except Exception as error:
             log(f"comfy refused {error}")
             await inbox.queue.put(None)
@@ -257,6 +297,17 @@ async def gpu_session(server: str, token: str, up_host: str, up_port: int) -> No
         writer.close()
 
 
+async def listen_local(handler, host: str, listen: int) -> tuple[asyncio.AbstractServer, str]:
+    """本機埠：127.0.0.1／localhost 時同時聽 IPv4 與 IPv6 loopback，macOS 瀏覽器開 localhost 走 ::1 也連得到。"""
+    if host in LOOPBACK_NAMES:
+        try:
+            return await asyncio.start_server(handler, ["127.0.0.1", "::1"], listen), "localhost"
+        except OSError:
+            return await asyncio.start_server(handler, "127.0.0.1", listen), "127.0.0.1"
+    server_socket = await asyncio.start_server(handler, host, listen)
+    return server_socket, ("localhost" if host == "::1" else host)
+
+
 async def run_open(server: str, token: str, host: str, listen: int) -> None:
     sockets: dict[int, asyncio.StreamWriter] = {}
     tunnel_writer: asyncio.StreamWriter | None = None
@@ -292,8 +343,7 @@ async def run_open(server: str, token: str, host: str, listen: int) -> None:
                 pass
             browser_writer.close()
 
-    server_socket = await asyncio.start_server(on_browser, host, listen)
-    shown = "localhost" if host in {"127.0.0.1", "::1"} else host
+    server_socket, shown = await listen_local(on_browser, host, listen)
     print(f"http://{shown}:{listen}", flush=True)
 
     async def session() -> None:
@@ -362,6 +412,79 @@ def run_auth_line(auth_url: str, server: str, upstream: str) -> None:
         return
 
 
+async def pair_aicenter(server: str) -> tuple[tuple[asyncio.StreamReader, asyncio.StreamWriter], str]:
+    """向中繼要 6 碼，等使用者在 AiCenter 按確認；回傳已綁定的連線與重連 token。"""
+    host, _, port_text = server.rpartition(":")
+    reader, writer = await asyncio.open_connection(host, int(port_text))
+    try:
+        writer.write(b"CCOK 1\nROLE pair\nPROVIDER aicenter\n\n")
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=20)
+        text = line.decode("utf-8", "replace").strip()
+        parts = text.split(" ", 3)
+        if len(parts) != 4 or parts[0] != "PAIR":
+            raise ConnectionError(text or "pair failed")
+        _, code, ttl, url = parts
+        minutes = max(1, int(ttl) // 60) if ttl.isdigit() else 10
+        bar = "=" * 56
+        print(bar, flush=True)
+        print(f"  AiCenter 配對碼：{code}", flush=True)
+        print(f"  確認連結：{url}", flush=True)
+        print(f"  {minutes} 分鐘內有效。登入 AiCenter 後按「確認連接」，", flush=True)
+        print("  或到 設定 > Colab 輸入這 6 碼。", flush=True)
+        print(bar, flush=True)
+        while True:
+            line = await asyncio.wait_for(reader.readline(), timeout=90)
+            if not line:
+                raise ConnectionError("server closed")
+            text = line.decode("utf-8", "replace").strip()
+            if text == "WAIT":
+                continue
+            if text.startswith("OK "):
+                fields = text.split(" ", 3)
+                if len(fields) < 3:
+                    raise ConnectionError("bad pair reply")
+                user_id, token = fields[1], fields[2]
+                label = fields[3] if len(fields) > 3 else ""
+                who = f"#{user_id}" + (f"（{label}）" if label else "")
+                print(f"已連上 AiCenter 帳號 {who}。保持這個程式執行，關掉就斷線。", flush=True)
+                return (reader, writer), token
+            if text.startswith("ERR expired"):
+                raise PairExpired("配對碼過期")
+            raise ConnectionError(text or "pair failed")
+    except BaseException:
+        writer.close()
+        raise
+
+
+async def run_auth_aicenter(server: str, up_host: str, up_port: int) -> None:
+    try:
+        _r, probe = await open_upstream(up_host, up_port)
+        probe.close()
+    except OSError:
+        log(f"提醒：{up_host}:{up_port} 目前沒有服務在聽，ComfyUI 啟動後就會自動可用。")
+    token = ""
+    while True:
+        try:
+            if token:
+                conn = await connect(server, "gpu", token)
+            else:
+                conn, token = await pair_aicenter(server)
+                print(f"轉發 {up_host}:{up_port} → AiCenter", flush=True)
+            await gpu_session(server, token, up_host, up_port, conn=conn)
+            log("通道中斷，重新連線…")
+        except AuthRejected:
+            token = ""
+            log("通道 token 失效（伺服器重啟或在別台重新配對），重新產生配對碼。")
+            continue
+        except PairExpired:
+            log("配對碼過期，重新產生一組。")
+            continue
+        except Exception as error:
+            log(f"aicenter retry {type(error).__name__}: {error}")
+        await asyncio.sleep(3)
+
+
 def run_pair(auth_url: str, server: str, code: str, host: str, listen: int) -> None:
     status, body = http_json("POST", auth_url.rstrip("/") + "/auth/redeem", {"code": code})
     if status != 200 or not body or not body.get("token"):
@@ -377,6 +500,9 @@ def main() -> None:
     server = env_or_dotenv("CCOK_SERVER", file_env.get("CCOK_SERVER", DEFAULT_SERVER) or DEFAULT_SERVER)
     auth_url = env_or_dotenv("CCOK_AUTH_URL", file_env.get("CCOK_AUTH_URL", DEFAULT_AUTH_URL) or DEFAULT_AUTH_URL)
     try:
+        if mode == "auth_aicenter":
+            asyncio.run(run_auth_aicenter(server, host, listen))
+            return
         if mode == "auth_line":
             run_auth_line(auth_url, server, f"127.0.0.1:{listen}")
             return
