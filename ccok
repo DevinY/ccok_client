@@ -5,6 +5,7 @@
 ./ccok gpu
 ./ccok auth line 8188
 ./ccok Ab3k9q 8088
+./ccok Ab3k9q 0.0.0.0:8088
 """
 
 from __future__ import annotations
@@ -111,12 +112,26 @@ def http_json(method: str, url: str, payload: dict | None = None, timeout: float
         return error.code, body
 
 
-def parse(argv: list[str]) -> tuple[str, int, str]:
-    """回傳 (mode, port, pair_code)。pair_code 僅 mode=pair 有值。"""
+def split_listen(text: str, usage: str) -> tuple[str, int]:
+    """純數字是 127.0.0.1:埠；否則是 位址:埠，例如 0.0.0.0:8088。"""
+    if text.isdigit():
+        host, port_text = "127.0.0.1", text
+    else:
+        host, sep, port_text = text.rpartition(":")
+        if sep != ":" or host == "" or not port_text.isdigit():
+            raise SystemExit(usage)
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise SystemExit("埠要在 1 到 65535")
+    return host, port
+
+
+def parse(argv: list[str]) -> tuple[str, str, int, str]:
+    """回傳 (mode, host, port, pair_code)。pair_code 僅 mode=pair 有值。"""
     if len(argv) == 0:
-        return "open", 8189, ""
+        return "open", "127.0.0.1", 8189, ""
     if argv == ["gpu"]:
-        return "gpu", 8189, ""
+        return "gpu", "127.0.0.1", 8189, ""
     if argv[0] == "auth":
         if len(argv) == 1 or argv[1] != "line":
             raise SystemExit("用法: ./ccok auth line [8188]")
@@ -125,20 +140,16 @@ def parse(argv: list[str]) -> tuple[str, int, str]:
             if not argv[2].isdigit():
                 raise SystemExit("upstream 埠要是數字")
             port = int(argv[2])
-        return "auth_line", port, ""
-    if len(argv) == 1 and argv[0].isdigit():
-        port = int(argv[0])
-        if not 1 <= port <= 65535:
-            raise SystemExit("埠要在 1 到 65535")
-        return "open", port, ""
+        return "auth_line", "127.0.0.1", port, ""
+    if len(argv) == 1 and (argv[0].isdigit() or ":" in argv[0]):
+        host, port = split_listen(argv[0], "用法: ./ccok [埠|位址:埠]")
+        return "open", host, port, ""
     if len(argv) >= 1 and argv[0].isalnum() and not argv[0].isdigit() and argv[0] not in {"gpu", "open", "auth"}:
-        port = 8189
+        host, port = "127.0.0.1", 8189
         if len(argv) >= 2:
-            if not argv[1].isdigit():
-                raise SystemExit("用法: ./ccok <連線碼> [埠]")
-            port = int(argv[1])
-        return "pair", port, argv[0]
-    raise SystemExit("用法: ./ccok 8818 | ./ccok gpu | ./ccok auth line 8188 | ./ccok <連線碼> [埠]")
+            host, port = split_listen(argv[1], "用法: ./ccok <連線碼> [埠|位址:埠]")
+        return "pair", host, port, argv[0]
+    raise SystemExit("用法: ./ccok 8818 | ./ccok 0.0.0.0:8088 | ./ccok gpu | ./ccok auth line 8188 | ./ccok <連線碼> [埠|位址:埠]")
 
 
 async def send(writer: asyncio.StreamWriter, lock: asyncio.Lock, kind: int, stream_id: int, payload: bytes = b"") -> None:
@@ -246,7 +257,7 @@ async def gpu_session(server: str, token: str, up_host: str, up_port: int) -> No
         writer.close()
 
 
-async def run_open(server: str, token: str, listen: int) -> None:
+async def run_open(server: str, token: str, host: str, listen: int) -> None:
     sockets: dict[int, asyncio.StreamWriter] = {}
     tunnel_writer: asyncio.StreamWriter | None = None
     tunnel_lock = asyncio.Lock()
@@ -281,8 +292,9 @@ async def run_open(server: str, token: str, listen: int) -> None:
                 pass
             browser_writer.close()
 
-    server_socket = await asyncio.start_server(on_browser, "127.0.0.1", listen)
-    print(f"http://localhost:{listen}", flush=True)
+    server_socket = await asyncio.start_server(on_browser, host, listen)
+    shown = "localhost" if host in {"127.0.0.1", "::1"} else host
+    print(f"http://{shown}:{listen}", flush=True)
 
     async def session() -> None:
         nonlocal tunnel_writer
@@ -350,17 +362,17 @@ def run_auth_line(auth_url: str, server: str, upstream: str) -> None:
         return
 
 
-def run_pair(auth_url: str, server: str, code: str, listen: int) -> None:
+def run_pair(auth_url: str, server: str, code: str, host: str, listen: int) -> None:
     status, body = http_json("POST", auth_url.rstrip("/") + "/auth/redeem", {"code": code})
     if status != 200 or not body or not body.get("token"):
         raise SystemExit(f"redeem failed: {status} {body}")
     token = str(body["token"])
     save_token(token)
-    asyncio.run(run_open(server, token, listen))
+    asyncio.run(run_open(server, token, host, listen))
 
 
 def main() -> None:
-    mode, listen, pair_code = parse(sys.argv[1:])
+    mode, host, listen, pair_code = parse(sys.argv[1:])
     file_env = dotenv(ENV_PATH)
     server = env_or_dotenv("CCOK_SERVER", file_env.get("CCOK_SERVER", DEFAULT_SERVER) or DEFAULT_SERVER)
     auth_url = env_or_dotenv("CCOK_AUTH_URL", file_env.get("CCOK_AUTH_URL", DEFAULT_AUTH_URL) or DEFAULT_AUTH_URL)
@@ -369,13 +381,13 @@ def main() -> None:
             run_auth_line(auth_url, server, f"127.0.0.1:{listen}")
             return
         if mode == "pair":
-            run_pair(auth_url, server, pair_code, listen)
+            run_pair(auth_url, server, pair_code, host, listen)
             return
         token = load_token()
         if mode == "gpu":
             asyncio.run(run_gpu(server, token, env_or_dotenv("CCOK_UPSTREAM", "127.0.0.1:8188")))
         else:
-            asyncio.run(run_open(server, token, listen))
+            asyncio.run(run_open(server, token, host, listen))
     except KeyboardInterrupt:
         return
 
