@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import random
+import ssl
 import struct
 import sys
 import urllib.error
@@ -23,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 ENV_PATH = ROOT / ".env"
+CERT_PATH = ROOT / "certs" / "ccok.crt"
 # 官方通道；自架者可在 .env 覆寫 CCOK_SERVER
 DEFAULT_SERVER = "220.134.172.98:17421"
 DEFAULT_AUTH_URL = "https://ccok.ccc.tc"
@@ -187,9 +189,24 @@ async def read_frame(reader: asyncio.StreamReader) -> tuple[int, int, bytes]:
     return kind, stream_id, payload
 
 
+def tunnel_ssl() -> ssl.SSLContext:
+    """只信任內附的官方憑證。自架中繼時用 CCOK_CA 指向自己的憑證。"""
+    cafile = env_or_dotenv("CCOK_CA")
+    path = Path(cafile).expanduser() if cafile else CERT_PATH
+    if not path.is_file():
+        raise SystemExit(f"找不到通道憑證：{path}")
+    context = ssl.create_default_context(cafile=str(path))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+async def open_tunnel(host: str, port: int) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    return await asyncio.open_connection(host, port, ssl=tunnel_ssl(), server_hostname=host)
+
+
 async def connect(server: str, role: str, token: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     host, _, port_text = server.rpartition(":")
-    reader, writer = await asyncio.open_connection(host, int(port_text))
+    reader, writer = await open_tunnel(host, int(port_text))
     writer.write(f"CCOK 1\nROLE {role}\nAUTH {token}\n\n".encode())
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=20)
@@ -415,7 +432,7 @@ def run_auth_line(auth_url: str, server: str, upstream: str) -> None:
 async def pair_aicenter(server: str) -> tuple[tuple[asyncio.StreamReader, asyncio.StreamWriter], str]:
     """向中繼要 6 碼，等使用者在 AiCenter 按確認；回傳已綁定的連線與重連 token。"""
     host, _, port_text = server.rpartition(":")
-    reader, writer = await asyncio.open_connection(host, int(port_text))
+    reader, writer = await open_tunnel(host, int(port_text))
     try:
         writer.write(b"CCOK 1\nROLE pair\nPROVIDER aicenter\n\n")
         await writer.drain()
