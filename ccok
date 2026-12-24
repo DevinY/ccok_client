@@ -17,6 +17,7 @@ import os
 import random
 import ssl
 import struct
+import secrets
 import sys
 import urllib.error
 import urllib.request
@@ -204,10 +205,32 @@ async def open_tunnel(host: str, port: int) -> tuple[asyncio.StreamReader, async
     return await asyncio.open_connection(host, port, ssl=tunnel_ssl(), server_hostname=host)
 
 
+
+def runtime_id() -> str:
+    """這個 Colab runtime 的固定識別碼：第一次產生後存在磁碟，同一個 runtime 重新配對、換金鑰也不變。
+
+    Colab 的 /content 在 runtime 結束時清掉，所以新的 runtime 會得到新的識別碼。寫不進去就不帶，中繼退回用金鑰分辨。
+    """
+    base = Path("/content") if Path("/content").is_dir() else ROOT
+    path = base / ".ccok_runtime_id"
+    try:
+        if path.is_file():
+            value = path.read_text().strip()
+            if value:
+                return value
+        value = secrets.token_hex(16)
+        path.write_text(value + "\n")
+        return value
+    except OSError:
+        return ""
+
+
 async def connect(server: str, role: str, token: str) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     host, _, port_text = server.rpartition(":")
     reader, writer = await open_tunnel(host, int(port_text))
-    writer.write(f"CCOK 1\nROLE {role}\nAUTH {token}\n\n".encode())
+    runtime = runtime_id() if role == "gpu" else None
+    extra = f"RUNTIME {runtime}\n" if runtime else ""
+    writer.write(f"CCOK 1\nROLE {role}\nAUTH {token}\n{extra}\n".encode())
     await writer.drain()
     line = await asyncio.wait_for(reader.readline(), timeout=20)
     if not line.startswith(b"OK "):
@@ -434,7 +457,9 @@ async def pair_aicenter(server: str) -> tuple[tuple[asyncio.StreamReader, asynci
     host, _, port_text = server.rpartition(":")
     reader, writer = await open_tunnel(host, int(port_text))
     try:
-        writer.write(b"CCOK 1\nROLE pair\nPROVIDER aicenter\n\n")
+        runtime = runtime_id()
+        extra = f"RUNTIME {runtime}\n" if runtime else ""
+        writer.write(f"CCOK 1\nROLE pair\nPROVIDER aicenter\n{extra}\n".encode())
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=20)
         text = line.decode("utf-8", "replace").strip()
